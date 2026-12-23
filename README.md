@@ -18,7 +18,7 @@ Actions → **Benchmark mpv** → Run workflow. Each build is described by one s
 Examples:
 
 - Baseline: `release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z` (`我的 GCC mcfthread`, latest GCC/mcfthread build from `HedioKojima/mpv-win64` at the time of writing)
-- Candidate: `release://HedioKojima/test-mpv/fixtures/mpv-x64-clang64-20261222_1228.7z` (`我的 clang64`, mirrored MSYS2 clang64 build from `HedioKojima/media-autobuild_suite`)
+- Candidate: `release://Andarwinux/mpv-winbuild/2026-12-23-af4a2cd749/mpv-x86_64-v3-20261223-git-06749c4e69.7z` (`Andarwinux x86_64-v3 (PGO)`, latest optimized x86-64-v3 build from `Andarwinux/mpv-winbuild`)
 
 `baseline_label` / `candidate_label` set the display names used in the report. `rounds`
 (default `7`) controls the paired throughput runs, `playback_rounds` (default `3`) controls

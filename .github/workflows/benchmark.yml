@@ -16,11 +16,11 @@ on:
         description: '候选构建：release://owner/repo/tag/asset、artifact://owner/repo/run_id/artifact_name 或 https://...'
         type: string
         required: true
-        default: release://HedioKojima/test-mpv/fixtures/mpv-x64-clang64-20261222_1228.7z
+        default: release://Andarwinux/mpv-winbuild/2026-12-23-af4a2cd749/mpv-x86_64-v3-20261223-git-06749c4e69.7z
       candidate_label:
         description: 候选展示名称
         type: string
-        default: 我的 clang64
+        default: Andarwinux x86_64-v3 (PGO)
       rounds:
         description: 吞吐配对轮数
         type: string
