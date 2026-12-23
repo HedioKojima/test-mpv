@@ -49,12 +49,14 @@ median and min–max), CPU ms/frame, binary size, and the geometric mean across 
 
 ## Real-time playback CPU / memory benchmark
 
-The same two builds also play 10-second clips at normal speed (without `--untimed`) with
+The same two builds also play short clips at normal speed (without `--untimed`) with
 `vo=null --audio=no --hwdec=no --framedrop=no`:
 
-- H.264 1080p and H.264 4K (Jellyfin 4K AVC 40M sample)
-- HEVC 1080p and HEVC 4K (Jellyfin 4K HEVC 8-bit 40M sample)
-- H.264 1080p + libass stress subtitles
+- H.264 1080p (10 s)
+- H.264 4K (300 frames, 5 s at 60 fps; Jellyfin 4K AVC 40M sample)
+- HEVC 1080p (10 s)
+- HEVC 4K (300 frames, 5 s at 60 fps; Jellyfin 4K HEVC 8-bit 40M sample)
+- H.264 1080p + libass stress subtitles (10 s)
 
 For each run, Windows `GetProcessTimes` (CPU time) and `GetProcessMemoryInfo` (peak working
 set) are read from the mpv process. CPU load is reported as a percentage of all logical CPUs
