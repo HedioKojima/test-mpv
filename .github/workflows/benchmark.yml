@@ -16,11 +16,11 @@ on:
         description: '候选构建：release://owner/repo/tag/asset、artifact://owner/repo/run_id/artifact_name 或 https://...'
         type: string
         required: true
-        default: release://HedioKojima/test-mpv/fixtures/mpv-x64-clang64-20261222_1228.7z
+        default: release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z
       candidate_label:
         description: 候选展示名称
         type: string
-        default: 我的 clang64
+        default: 我的 GCC mcfthread
       rounds:
         description: 吞吐配对轮数
         type: string
