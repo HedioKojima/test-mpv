@@ -7,11 +7,11 @@ on:
         description: '基线构建：release://owner/repo/tag/asset、artifact://owner/repo/run_id/artifact_name 或 https://...'
         type: string
         required: true
-        default: release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z
+        default: release://zhongfly/mpv-winbuild/2026-12-22-af4a2cd749/mpv-x86_64-v3-20261222-git-af4a2cd749.7z
       baseline_label:
         description: 基线展示名称
         type: string
-        default: GCC + mcfthread
+        default: zhongfly (Clang v3)
       candidate:
         description: '候选构建：release://owner/repo/tag/asset、artifact://owner/repo/run_id/artifact_name 或 https://...'
         type: string
@@ -20,7 +20,7 @@ on:
       candidate_label:
         description: 候选展示名称
         type: string
-        default: Clang64
+        default: 我的 clang64
       rounds:
         description: 吞吐配对轮数
         type: string

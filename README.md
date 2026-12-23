@@ -17,8 +17,8 @@ Actions → **Benchmark mpv** → Run workflow. Each build is described by one s
 
 Examples:
 
-- Baseline: `release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z` (`GCC + mcfthread`)
-- Candidate: `release://HedioKojima/test-mpv/fixtures/mpv-x64-clang64-20261222_1228.7z` (`Clang64`)
+- Baseline: `release://zhongfly/mpv-winbuild/2026-12-22-af4a2cd749/mpv-x86_64-v3-20261222-git-af4a2cd749.7z` (`zhongfly (Clang v3)`, the latest zhongfly release at the time of writing)
+- Candidate: `release://HedioKojima/test-mpv/fixtures/mpv-x64-clang64-20261222_1228.7z` (`我的 clang64`, mirrored from `media-autobuild_suite` clang64 run 51054150880)
 - Or directly from a run: `artifact://HedioKojima/media-autobuild_suite/51054150880/mpv-x64-clang64-20261222_1228.7z`
 
 `baseline_label` / `candidate_label` set the display names used in the report. `rounds`
