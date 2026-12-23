@@ -17,12 +17,14 @@ Actions → **Benchmark mpv** → Run workflow. Each build is described by one s
 
 Examples:
 
-- Baseline: `release://zhongfly/mpv-winbuild/2026-12-22-af4a2cd749/mpv-x86_64-v3-20261222-git-af4a2cd749.7z` (`zhongfly (Clang v3)`, the latest zhongfly release at the time of writing)
-- Candidate: `release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z` (`我的 GCC mcfthread`, latest GCC/mcfthread build from `HedioKojima/mpv-win64` at the time of writing)
+- Baseline: `release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z` (`我的 GCC mcfthread`, latest GCC/mcfthread build from `HedioKojima/mpv-win64` at the time of writing)
+- Candidate: `release://HedioKojima/test-mpv/fixtures/mpv-x64-clang64-20261222_1228.7z` (`我的 clang64`, mirrored MSYS2 clang64 build from `HedioKojima/media-autobuild_suite`)
 
 `baseline_label` / `candidate_label` set the display names used in the report. `rounds`
 (default `7`) controls the paired throughput runs, `playback_rounds` (default `3`) controls
-the real-time playback CPU/memory runs, and `warmup` (default `1`) sets warmup passes.
+the real-time playback CPU/memory runs, `lua_startup_rounds` (default `15`) controls the
+Lua built-in script on/off startup runs, `lua_rounds` (default `7`) controls the Lua probe
+microbenchmark runs, and `warmup` (default `1`) sets warmup passes.
 
 ### Artifact access (`BENCH_GH_TOKEN`)
 
@@ -32,19 +34,28 @@ artifact needs a fine-grained PAT stored as repository secret `BENCH_GH_TOKEN` w
 downloaded as an outer zip and may contain a nested `.7z`, which the workflow extracts.
 
 Results are written to the job summary and uploaded as the `mpv-bench-results` artifact
-(`summary.md`, `results.json`, `sub_stress.ass`).
+(`summary.md`, `results.json`, `sub_stress.ass`, `lua_probe.lua`).
 
 ## Scope
 
 Benchmarks only CPU paths: software decode (H.264 / HEVC / AV1 / VP9 1080p), swscale Lanczos
-upscale to 4K, and libass subtitle rendering. Hosted Windows runners have no GPU, so hardware
-decoding and `vo=gpu-next` performance are not measured.
+upscale to 4K, libass subtitle rendering, and Lua script loading / LuaJIT / mpv Lua API /
+timer responsiveness. Hosted Windows runners have no GPU, so hardware decoding and
+`vo=gpu-next` performance are not measured; they also have no hardware power meter, so
+playback CPU time/load and timer jitter are used as power/performance proxies.
 
 ## Throughput benchmark
 
 Each workload runs with `vo=null --audio=no --hwdec=no --untimed`, after warmup, in alternating
 A/B order. The report gives per-workload fps, paired speedup (baseline time / candidate time;
 median and min–max), CPU ms/frame, binary size, and the geometric mean across paired workloads.
+
+Note: `--load-scripts=no` only disables auto-loading user scripts from the config `scripts/`
+directory; mpv built-in Lua scripts remain enabled unless their individual options are turned
+off. The classic throughput/playback workloads therefore explicitly pass `--osc=no`,
+`--ytdl=no`, `--load-stats-overlay=no`, `--load-console=no`, `--load-auto-profiles=no`,
+`--load-select=no`, `--load-positioning=no`, `--load-commands=no`, and
+`--load-context-menu=no` to measure a true **Lua scripts off** baseline.
 
 ## Real-time playback CPU / memory benchmark
 
@@ -68,3 +79,25 @@ Before measuring, every workload is probed on both builds with a few frames:
 - only one build supports it (for example AV1 when the GCC build lacks dav1d) → listed in a
   separate **single-build support** table and excluded from the paired speedup;
 - both support it → included in the paired comparison and geometric mean.
+## Lua script benchmark
+
+A dedicated Lua suite runs in the same job:
+
+1. **Startup / built-in script loading** (`lua_startup_rounds`): decode one frame with
+   `--untimed`, once with all built-in Lua scripts explicitly disabled and once with the
+   default set enabled (8 built-in scripts on Windows: osc, ytdl_hook, stats, console,
+   auto_profiles, select, positioning, commands). Reports wall time, process CPU time and
+   peak working set, plus the on−off delta and on/off ratio for each build.
+2. **LuaJIT / mpv Lua API microbenchmark** (`lua_rounds`): `lua_probe.lua` runs fixed
+   arithmetic, table, string and `mp.get_property` workloads, both with built-ins off and on.
+   Reports script `os.clock()` timings and whole-process wall/CPU/memory. Probe output files
+   are also kept in the artifact (`lua_probe_*.tsv`).
+3. **Built-ins-enabled real-time playback** (`playback_rounds`): H.264 1080p, HEVC 4K and
+   H.264 1080p + libass stress with default built-in Lua scripts on; plus H.264 1080p and
+   HEVC 4K with an additional 5 ms periodic probe timer that queries `time-pos` on every
+   tick. Reports CPU load, peak memory, callback count, gap mean/p95/max, missed-tick ratio
+   and property-query latency. The report also compares built-ins on vs the classic
+   playback rows (explicitly off) within each build.
+
+The Windows `GetProcessTimes` / `GetProcessMemoryInfo` APIs and runner details are identical
+to the classic playback benchmark.

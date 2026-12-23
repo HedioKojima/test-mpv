@@ -7,20 +7,20 @@ on:
         description: '基线构建：release://owner/repo/tag/asset、artifact://owner/repo/run_id/artifact_name 或 https://...'
         type: string
         required: true
-        default: release://zhongfly/mpv-winbuild/2026-12-22-af4a2cd749/mpv-x86_64-v3-20261222-git-af4a2cd749.7z
+        default: release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z
       baseline_label:
         description: 基线展示名称
         type: string
-        default: zhongfly (Clang v3)
+        default: 我的 GCC mcfthread
       candidate:
         description: '候选构建：release://owner/repo/tag/asset、artifact://owner/repo/run_id/artifact_name 或 https://...'
         type: string
         required: true
-        default: release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z
+        default: release://HedioKojima/test-mpv/fixtures/mpv-x64-clang64-20261222_1228.7z
       candidate_label:
         description: 候选展示名称
         type: string
-        default: 我的 GCC mcfthread
+        default: 我的 clang64
       rounds:
         description: 吞吐配对轮数
         type: string
@@ -33,6 +33,14 @@ on:
         description: 预热次数（不计入统计）
         type: string
         default: "1"
+      lua_startup_rounds:
+        description: Lua 内置脚本开/关启动开销轮数
+        type: string
+        default: "15"
+      lua_rounds:
+        description: Lua 自定义探针微基准轮数
+        type: string
+        default: "7"
 
 permissions:
   contents: read
@@ -203,6 +211,8 @@ jobs:
         ROUNDS: ${{ inputs.rounds }}
         PLAYBACK_ROUNDS: ${{ inputs.playback_rounds }}
         WARMUP: ${{ inputs.warmup }}
+        LUA_STARTUP_ROUNDS: ${{ inputs.lua_startup_rounds }}
+        LUA_ROUNDS: ${{ inputs.lua_rounds }}
         BASELINE_LABEL: ${{ inputs.baseline_label }}
         CANDIDATE_LABEL: ${{ inputs.candidate_label }}
         BASELINE_SPEC: ${{ inputs.baseline }}
@@ -219,6 +229,8 @@ jobs:
           --rounds "$env:ROUNDS" `
           --playback-rounds "$env:PLAYBACK_ROUNDS" `
           --warmup "$env:WARMUP" `
+          --lua-startup-rounds "$env:LUA_STARTUP_ROUNDS" `
+          --lua-rounds "$env:LUA_ROUNDS" `
           --output bench-results
 
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -13,6 +13,7 @@ import ctypes
 import json
 import math
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -25,11 +26,29 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+# --load-scripts=no only disables auto-loading user scripts from the config
+# scripts/ directory.  Built-in scripts (osc, ytdl_hook, stats, console,
+# auto_profiles, select, positioning, commands) are controlled by their own
+# options and are ON by default, so explicitly turn each one off for the
+# classic "Lua scripts off" decode/playback tests.
+LUA_BUILTIN_DISABLE = [
+    "--osc=no",
+    "--ytdl=no",
+    "--load-stats-overlay=no",
+    "--load-console=no",
+    "--load-auto-profiles=no",
+    "--load-select=no",
+    "--load-positioning=no",
+    "--load-commands=no",
+    "--load-context-menu=no",
+]
+
 # Options shared by every workload.  Keep builds isolated from user config and
 # make mpv decode as fast as it can, without sleeping for real playback timing.
 MPV_COMMON = [
     "--no-config",
     "--load-scripts=no",
+    *LUA_BUILTIN_DISABLE,
     "--vo=null",
     "--audio=no",
     "--hwdec=no",
@@ -89,6 +108,7 @@ WORKLOADS = [
 PLAYBACK_COMMON = [
     "--no-config",
     "--load-scripts=no",
+    *LUA_BUILTIN_DISABLE,
     "--vo=null",
     "--audio=no",
     "--hwdec=no",
@@ -131,6 +151,86 @@ PLAYBACK_WORKLOADS = [
         "asset": "h264_1080p.mp4",
         "frames": 600,
         "extra": ["--vf=sub", "--sub-file={ASS}"],
+    },
+]
+
+# Dedicated Lua suite.  The reference condition keeps mpv's built-in Lua
+# scripts enabled (default options) and adds a custom probe/timer script where
+# needed; scripts_off disables every built-in script explicitly.
+LUA_BASE_COMMON = [
+    "--no-config",
+    "--load-scripts=no",
+    "--vo=null",
+    "--audio=no",
+    "--hwdec=no",
+    "--framedrop=no",
+    "--msg-level=all=error",
+]
+
+LUA_STARTUP_WORKLOAD = {
+    "id": "lua_startup",
+    "desc": "启动加载内置 Lua 脚本（解码 1 帧）",
+    "asset": "h264_1080p.mp4",
+    "frames": 1,
+    "extra": [],
+}
+
+LUA_PROBE_SCENARIOS = [
+    {
+        "id": "lua_probe_scripts_off",
+        "desc": "仅自定义探针（显式关闭内置 Lua 脚本）",
+        "scripts_on": False,
+    },
+    {
+        "id": "lua_probe_scripts_on",
+        "desc": "默认内置 Lua 脚本开启 + 自定义探针",
+        "scripts_on": True,
+    },
+]
+
+# Built-in scripts ON during normal-speed playback.  The first three directly
+# correspond to the classic decode playback rows (which now explicitly turn
+# built-in scripts OFF), so on/off CPU and memory differences are comparable.
+LUA_PLAYBACK_WORKLOADS = [
+    {
+        "id": "lua_builtin_h264_1080p",
+        "desc": "内置 Lua 脚本开启：H.264 1080p 实时播放",
+        "asset": "h264_1080p.mp4",
+        "frames": 600,
+        "extra": [],
+        "probe": False,
+    },
+    {
+        "id": "lua_builtin_hevc_4k",
+        "desc": "内置 Lua 脚本开启：HEVC 4K 实时播放",
+        "asset": "hevc_4k.mp4",
+        "frames": 300,
+        "extra": [],
+        "probe": False,
+    },
+    {
+        "id": "lua_builtin_libass",
+        "desc": "内置 Lua 脚本开启：H.264 1080p + libass 实时播放",
+        "asset": "h264_1080p.mp4",
+        "frames": 600,
+        "extra": ["--vf=sub", "--sub-file={ASS}"],
+        "probe": False,
+    },
+    {
+        "id": "lua_timer_h264_1080p",
+        "desc": "内置脚本 + 自定义 5ms 定时器：H.264 1080p 实时播放",
+        "asset": "h264_1080p.mp4",
+        "frames": 600,
+        "extra": [],
+        "probe": True,
+    },
+    {
+        "id": "lua_timer_hevc_4k",
+        "desc": "内置脚本 + 自定义 5ms 定时器：HEVC 4K 实时播放",
+        "asset": "hevc_4k.mp4",
+        "frames": 300,
+        "extra": [],
+        "probe": True,
     },
 ]
 
@@ -429,6 +529,134 @@ def build_workload_args(
     return args
 
 
+def read_kv_tsv(path: Path) -> dict[str, str]:
+    data: dict[str, str] = {}
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        if "\t" in line:
+            key, value = line.split("\t", 1)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+        else:
+            continue
+        data[key.strip()] = value.strip()
+    return data
+
+
+_LUA_STRING_KEYS = {
+    "mode",
+    "finish_reason",
+    "lua_version",
+    "jit_version",
+    "jit_arch",
+    "jit_status",
+}
+
+
+def parse_lua_metrics(path: Path) -> dict:
+    if not path.is_file():
+        raise RuntimeError(f"Lua probe did not write output: {path}")
+    raw = read_kv_tsv(path)
+    if not raw:
+        raise RuntimeError(f"Lua probe output is empty: {path}")
+    parsed: dict = {}
+    for key, value in raw.items():
+        if key in _LUA_STRING_KEYS:
+            parsed[key] = value
+            continue
+        try:
+            parsed[key] = float(value)
+        except ValueError:
+            parsed[key] = value
+    return parsed
+
+
+def lua_metric_median(runs: list[dict], key: str) -> float | None:
+    values: list[float] = []
+    for run in runs:
+        if "error" in run:
+            continue
+        metrics = run.get("metrics") or {}
+        value = metrics.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            values.append(float(value))
+    return median(values) if values else None
+
+
+def lua_metric_str(runs: list[dict], key: str) -> str:
+    for run in runs:
+        if "error" in run:
+            continue
+        metrics = run.get("metrics") or {}
+        value = metrics.get(key)
+        if value is not None:
+            return str(value)
+    return "-"
+
+
+def build_lua_startup_args(asset_path: Path, scripts_on: bool) -> list[str]:
+    args = [*LUA_BASE_COMMON, "--untimed", "--frames=1"]
+    if not scripts_on:
+        args.extend(LUA_BUILTIN_DISABLE)
+    args.append(str(asset_path))
+    return args
+
+
+def build_lua_probe_args(
+    asset_path: Path,
+    probe_script: Path,
+    out_path: Path,
+    scripts_on: bool,
+) -> list[str]:
+    args = [*LUA_BASE_COMMON, "--untimed", "--frames=1"]
+    if not scripts_on:
+        args.extend(LUA_BUILTIN_DISABLE)
+    script_opts = (
+        f"lua_probe-out={out_path.as_posix()},"
+        "lua_probe-mode=bench,lua_probe-interval=0.005"
+    )
+    args.extend(
+        [
+            f"--script={probe_script.as_posix()}",
+            f"--script-opts={script_opts}",
+            str(asset_path),
+        ]
+    )
+    return args
+
+
+def build_lua_playback_args(
+    workload: dict,
+    assets_dir: Path,
+    ass_path: Path,
+    probe_script: Path,
+    out_path: Path | None,
+) -> list[str]:
+    asset = (assets_dir / workload["asset"]).resolve()
+    if not asset.is_file():
+        raise SystemExit(f"Missing benchmark asset: {asset}")
+    args = [*LUA_BASE_COMMON, f"--frames={workload['frames']}"]
+    if workload.get("probe"):
+        if out_path is None:
+            raise ValueError("probe playback requires an output path")
+        script_opts = (
+            f"lua_probe-out={out_path.as_posix()},"
+            "lua_probe-mode=timer,lua_probe-interval=0.005"
+        )
+        args.extend(
+            [
+                f"--script={probe_script.as_posix()}",
+                f"--script-opts={script_opts}",
+            ]
+        )
+    for extra in workload["extra"]:
+        args.append(extra.replace("{ASS}", str(ass_path)))
+    args.append(str(asset))
+    return args
+
+
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
@@ -448,12 +676,28 @@ def main() -> int:
         "--playback-rounds", type=int, default=3, help="实时播放资源测试轮数"
     )
     parser.add_argument("--warmup", type=int, default=1, help="预热次数")
+    parser.add_argument(
+        "--lua-startup-rounds",
+        type=int,
+        default=15,
+        help="Lua 内置脚本开关启动开销轮数",
+    )
+    parser.add_argument(
+        "--lua-rounds",
+        type=int,
+        default=7,
+        help="Lua 自定义探针微基准轮数",
+    )
     parser.add_argument("--output", default="bench-results", help="结果输出目录")
     opts = parser.parse_args()
     if opts.rounds < 1:
         parser.error("--rounds must be >= 1")
     if opts.playback_rounds < 1:
         parser.error("--playback-rounds must be >= 1")
+    if opts.lua_startup_rounds < 1:
+        parser.error("--lua-startup-rounds must be >= 1")
+    if opts.lua_rounds < 1:
+        parser.error("--lua-rounds must be >= 1")
     if opts.warmup < 0:
         parser.error("--warmup must be >= 0")
 
@@ -476,6 +720,11 @@ def main() -> int:
     ass_path = output_dir / "sub_stress.ass"
     make_stress_ass(ass_path)
 
+    probe_script = Path(__file__).resolve().with_name("lua_probe.lua")
+    if not probe_script.is_file():
+        raise SystemExit(f"Missing Lua probe script: {probe_script}")
+    shutil.copy2(probe_script, output_dir / "lua_probe.lua")
+
     versions = {label: get_version(exe) for label, exe in exes.items()}
     sizes = {label: exe.stat().st_size for label, exe in exes.items()}
 
@@ -489,6 +738,54 @@ def main() -> int:
         for w in PLAYBACK_WORKLOADS
     }
     logical_cpus = os.cpu_count() or 1
+
+    lua_startup_asset = (assets_dir / LUA_STARTUP_WORKLOAD["asset"]).resolve()
+    if not lua_startup_asset.is_file():
+        raise SystemExit(f"Missing benchmark asset: {lua_startup_asset}")
+    lua_startup_args = {
+        "scripts_off": build_lua_startup_args(lua_startup_asset, False),
+        "scripts_on": build_lua_startup_args(lua_startup_asset, True),
+    }
+    lua_probe_args = {
+        sc["id"]: {
+            "baseline": build_lua_probe_args(
+                lua_startup_asset,
+                probe_script,
+                output_dir / f"lua_probe_{sc['id']}_baseline.tsv",
+                sc["scripts_on"],
+            ),
+            "candidate": build_lua_probe_args(
+                lua_startup_asset,
+                probe_script,
+                output_dir / f"lua_probe_{sc['id']}_candidate.tsv",
+                sc["scripts_on"],
+            ),
+        }
+        for sc in LUA_PROBE_SCENARIOS
+    }
+    lua_probe_out = {
+        sc["id"]: {
+            "baseline": output_dir / f"lua_probe_{sc['id']}_baseline.tsv",
+            "candidate": output_dir / f"lua_probe_{sc['id']}_candidate.tsv",
+        }
+        for sc in LUA_PROBE_SCENARIOS
+    }
+    lua_playback_out: dict[str, dict[str, Path | None]] = {}
+    lua_playback_args: dict[str, dict[str, list[str]]] = {}
+    for workload in LUA_PLAYBACK_WORKLOADS:
+        wid = workload["id"]
+        lua_playback_out[wid] = {}
+        lua_playback_args[wid] = {}
+        for side in ("baseline", "candidate"):
+            out_path = (
+                output_dir / f"lua_playback_{wid}_{side}.tsv"
+                if workload.get("probe")
+                else None
+            )
+            lua_playback_out[wid][side] = out_path
+            lua_playback_args[wid][side] = build_lua_playback_args(
+                workload, assets_dir, ass_path, probe_script, out_path
+            )
 
     def brief_error(exc: Exception) -> str:
         lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
@@ -562,6 +859,45 @@ def main() -> int:
                     playback_args[workload["id"]],
                     exes[label].parent,
                 )
+        for cond in ("scripts_off", "scripts_on"):
+            for side in ("baseline", "candidate"):
+                try:
+                    run_once(
+                        exes[side],
+                        lua_startup_args[cond],
+                        exes[side].parent,
+                        monitor_memory=True,
+                    )
+                except Exception:
+                    pass
+        for scenario in LUA_PROBE_SCENARIOS:
+            for side in ("baseline", "candidate"):
+                out_path = lua_probe_out[scenario["id"]][side]
+                if out_path.exists():
+                    out_path.unlink()
+                try:
+                    run_once(
+                        exes[side],
+                        lua_probe_args[scenario["id"]][side],
+                        exes[side].parent,
+                        monitor_memory=True,
+                    )
+                except Exception:
+                    pass
+        for workload in LUA_PLAYBACK_WORKLOADS:
+            for side in ("baseline", "candidate"):
+                out_path = lua_playback_out[workload["id"]][side]
+                if out_path is not None and out_path.exists():
+                    out_path.unlink()
+                try:
+                    run_once(
+                        exes[side],
+                        lua_playback_args[workload["id"]][side],
+                        exes[side].parent,
+                        monitor_memory=True,
+                    )
+                except Exception:
+                    pass
 
     records = {
         w["id"]: {"baseline": [], "candidate": []} for w in active_workloads
@@ -647,6 +983,168 @@ def main() -> int:
                     f"mem {fmt(mem_mib, 1)} MiB",
                     flush=True,
                 )
+
+    lua_startup_records = {
+        "scripts_off": {"baseline": [], "candidate": []},
+        "scripts_on": {"baseline": [], "candidate": []},
+    }
+    for round_idx in range(opts.lua_startup_rounds):
+        conds = ["scripts_off", "scripts_on"]
+        if round_idx % 2 == 1:
+            conds.reverse()
+        for cond in conds:
+            labels_order = ["baseline", "candidate"]
+            if round_idx % 2 == 1:
+                labels_order.reverse()
+            for side in labels_order:
+                try:
+                    result = run_once(
+                        exes[side],
+                        lua_startup_args[cond],
+                        exes[side].parent,
+                        timeout_s=60,
+                        monitor_memory=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    result = {"error": brief_error(exc)}
+                lua_startup_records[cond][side].append(result)
+                if "error" in result:
+                    print(
+                        f"[lua-startup {round_idx + 1}/{opts.lua_startup_rounds}] "
+                        f"{cond} {labels[side]}: ERROR {result['error']}",
+                        flush=True,
+                    )
+                else:
+                    mem_mib = (
+                        result["memory_peak_bytes"] / 1024 / 1024
+                        if result["memory_peak_bytes"] is not None
+                        else None
+                    )
+                    print(
+                        f"[lua-startup {round_idx + 1}/{opts.lua_startup_rounds}] "
+                        f"{cond} {labels[side]}: wall {result['wall_s'] * 1000:.1f} ms, "
+                        f"cpu {fmt(result['cpu_s'] and result['cpu_s'] * 1000, 1)} ms, "
+                        f"mem {fmt(mem_mib, 1)} MiB",
+                        flush=True,
+                    )
+
+    lua_probe_records = {
+        sc["id"]: {"baseline": [], "candidate": []} for sc in LUA_PROBE_SCENARIOS
+    }
+    for round_idx in range(opts.lua_rounds):
+        order = list(LUA_PROBE_SCENARIOS)
+        if round_idx % 2 == 1:
+            order.reverse()
+        for scenario in order:
+            sid = scenario["id"]
+            labels_order = ["baseline", "candidate"]
+            if round_idx % 2 == 1:
+                labels_order.reverse()
+            for side in labels_order:
+                out_path = lua_probe_out[sid][side]
+                if out_path.exists():
+                    out_path.unlink()
+                try:
+                    result = run_once(
+                        exes[side],
+                        lua_probe_args[sid][side],
+                        exes[side].parent,
+                        timeout_s=120,
+                        monitor_memory=True,
+                    )
+                    result["metrics"] = parse_lua_metrics(out_path)
+                except Exception as exc:  # noqa: BLE001
+                    result = {"error": brief_error(exc)}
+                lua_probe_records[sid][side].append(result)
+                if "error" in result:
+                    print(
+                        f"[lua-probe {round_idx + 1}/{opts.lua_rounds}] "
+                        f"{sid} {labels[side]}: ERROR {result['error']}",
+                        flush=True,
+                    )
+                else:
+                    metrics = result["metrics"]
+                    arith_ms = (
+                        metrics.get("arith_clock_s", 0.0) * 1000.0
+                        if isinstance(metrics.get("arith_clock_s"), (int, float))
+                        else None
+                    )
+                    api_ms = (
+                        metrics.get("api_num_clock_s", 0.0) * 1000.0
+                        if isinstance(metrics.get("api_num_clock_s"), (int, float))
+                        else None
+                    )
+                    print(
+                        f"[lua-probe {round_idx + 1}/{opts.lua_rounds}] "
+                        f"{sid} {labels[side]}: wall {result['wall_s'] * 1000:.1f} ms, "
+                        f"cpu {fmt(result['cpu_s'] and result['cpu_s'] * 1000, 1)} ms, "
+                        f"arith {fmt(arith_ms, 1)} ms, api {fmt(api_ms, 1)} ms, "
+                        f"{metrics.get('jit_version', '?')}",
+                        flush=True,
+                    )
+
+    lua_playback_records = {
+        w["id"]: {"baseline": [], "candidate": []} for w in LUA_PLAYBACK_WORKLOADS
+    }
+    for round_idx in range(opts.playback_rounds):
+        order = list(LUA_PLAYBACK_WORKLOADS)
+        if round_idx % 2 == 1:
+            order.reverse()
+        for workload in order:
+            wid = workload["id"]
+            labels_order = ["baseline", "candidate"]
+            if round_idx % 2 == 1:
+                labels_order.reverse()
+            for side in labels_order:
+                out_path = lua_playback_out[wid][side]
+                if out_path is not None and out_path.exists():
+                    out_path.unlink()
+                try:
+                    result = run_once(
+                        exes[side],
+                        lua_playback_args[wid][side],
+                        exes[side].parent,
+                        timeout_s=180,
+                        monitor_memory=True,
+                    )
+                    if workload.get("probe"):
+                        result["metrics"] = parse_lua_metrics(out_path)
+                except Exception as exc:  # noqa: BLE001
+                    result = {"error": brief_error(exc)}
+                lua_playback_records[wid][side].append(result)
+                if "error" in result:
+                    print(
+                        f"[lua-playback {round_idx + 1}/{opts.playback_rounds}] "
+                        f"{wid} {labels[side]}: ERROR {result['error']}",
+                        flush=True,
+                    )
+                else:
+                    cpu_pct = (
+                        result["cpu_s"] / result["wall_s"] / logical_cpus * 100.0
+                        if result["cpu_s"] is not None and result["wall_s"] > 0
+                        else None
+                    )
+                    mem_mib = (
+                        result["memory_peak_bytes"] / 1024 / 1024
+                        if result["memory_peak_bytes"] is not None
+                        else None
+                    )
+                    extra = ""
+                    if workload.get("probe"):
+                        m = result["metrics"]
+                        extra = (
+                            f", timer {fmt(m.get('timer_gap_mean_ms'), 2)} ms "
+                            f"(p95 {fmt(m.get('timer_gap_p95_ms'), 2)}, "
+                            f"max {fmt(m.get('timer_gap_max_ms'), 2)})"
+                        )
+                    print(
+                        f"[lua-playback {round_idx + 1}/{opts.playback_rounds}] "
+                        f"{wid} {labels[side]}: "
+                        f"wall {result['wall_s']:.2f}s, "
+                        f"cpu {fmt(cpu_pct, 1)}% total, "
+                        f"mem {fmt(mem_mib, 1)} MiB{extra}",
+                        flush=True,
+                    )
 
     summaries = []
     for workload in active_workloads:
@@ -742,7 +1240,7 @@ def main() -> int:
         mem_peak = median(mem_list) if mem_list else None
         return {
             "wall_s": walls,
-            "wall_s_median": median(walls),
+            "wall_s_median": median(walls) if walls else None,
             "cpu_s": [r["cpu_s"] for r in runs],
             "cpu_cores": cpu_cores,
             "cpu_percent_total": (
@@ -787,6 +1285,218 @@ def main() -> int:
             }
         )
 
+    def safe_ratio(num: float | None, den: float | None) -> float | None:
+        if num is None or den in (None, 0):
+            return None
+        return num / den
+
+    def summarize_external(runs: list[dict]) -> dict:
+        valid = [r for r in runs if "error" not in r]
+        walls = [r["wall_s"] for r in valid]
+        cpus = [r["cpu_s"] for r in valid if r["cpu_s"] is not None]
+        mems = [
+            r["memory_peak_bytes"]
+            for r in valid
+            if r["memory_peak_bytes"] is not None
+        ]
+        return {
+            "total_runs": len(runs),
+            "valid_runs": len(valid),
+            "errors": [r["error"] for r in runs if "error" in r],
+            "wall_ms_median": median(walls) * 1000.0 if walls else None,
+            "wall_ms_values": [w * 1000.0 for w in walls],
+            "cpu_ms_median": median(cpus) * 1000.0 if cpus else None,
+            "cpu_ms_values": [c * 1000.0 for c in cpus],
+            "memory_peak_mib": median(mems) / 1024.0 / 1024.0 if mems else None,
+            "memory_peak_mib_values": [m / 1024.0 / 1024.0 for m in mems],
+        }
+
+    lua_startup_stats = {
+        cond: {
+            side: summarize_external(lua_startup_records[cond][side])
+            for side in ("baseline", "candidate")
+        }
+        for cond in ("scripts_off", "scripts_on")
+    }
+    lua_startup_overhead: dict[str, dict] = {}
+    lua_startup_compare: dict[str, dict] = {}
+    for side in ("baseline", "candidate"):
+        off = lua_startup_stats["scripts_off"][side]
+        on = lua_startup_stats["scripts_on"][side]
+        wall_delta = (
+            on["wall_ms_median"] - off["wall_ms_median"]
+            if on["wall_ms_median"] is not None and off["wall_ms_median"] is not None
+            else None
+        )
+        cpu_delta = (
+            on["cpu_ms_median"] - off["cpu_ms_median"]
+            if on["cpu_ms_median"] is not None and off["cpu_ms_median"] is not None
+            else None
+        )
+        mem_delta = (
+            on["memory_peak_mib"] - off["memory_peak_mib"]
+            if on["memory_peak_mib"] is not None
+            and off["memory_peak_mib"] is not None
+            else None
+        )
+        lua_startup_overhead[side] = {
+            "wall_delta_ms": wall_delta,
+            "wall_ratio_on_off": safe_ratio(on["wall_ms_median"], off["wall_ms_median"]),
+            "cpu_delta_ms": cpu_delta,
+            "cpu_ratio_on_off": safe_ratio(on["cpu_ms_median"], off["cpu_ms_median"]),
+            "memory_delta_mib": mem_delta,
+        }
+    for cond in ("scripts_off", "scripts_on"):
+        base = lua_startup_stats[cond]["baseline"]
+        cand = lua_startup_stats[cond]["candidate"]
+        lua_startup_compare[cond] = {
+            "wall_ratio_cand_vs_base": safe_ratio(
+                cand["wall_ms_median"], base["wall_ms_median"]
+            ),
+            "cpu_ratio_cand_vs_base": safe_ratio(
+                cand["cpu_ms_median"], base["cpu_ms_median"]
+            ),
+            "memory_ratio_cand_vs_base": safe_ratio(
+                cand["memory_peak_mib"], base["memory_peak_mib"]
+            ),
+        }
+
+    lua_probe_metric_keys = [
+        "arith_first_clock_s",
+        "arith_clock_s",
+        "arith_wall_s",
+        "table_clock_s",
+        "table_wall_s",
+        "string_clock_s",
+        "string_wall_s",
+        "api_num_clock_s",
+        "api_num_wall_s",
+        "api_str_clock_s",
+        "api_str_wall_s",
+    ]
+    lua_probe_results = []
+    for scenario in LUA_PROBE_SCENARIOS:
+        sid = scenario["id"]
+        sides: dict[str, dict] = {}
+        for side in ("baseline", "candidate"):
+            runs = lua_probe_records[sid][side]
+            ext = summarize_external(runs)
+            metrics = {
+                key: lua_metric_median(runs, key) for key in lua_probe_metric_keys
+            }
+            ext.update(
+                {
+                    "metrics": metrics,
+                    "lua_version": lua_metric_str(runs, "lua_version"),
+                    "jit_version": lua_metric_str(runs, "jit_version"),
+                    "jit_arch": lua_metric_str(runs, "jit_arch"),
+                    "jit_status": lua_metric_str(runs, "jit_status"),
+                }
+            )
+            sides[side] = ext
+        ratios = {
+            key: safe_ratio(
+                sides["candidate"]["metrics"].get(key),
+                sides["baseline"]["metrics"].get(key),
+            )
+            for key in lua_probe_metric_keys
+        }
+        ratios["wall_ms"] = safe_ratio(
+            sides["candidate"]["wall_ms_median"],
+            sides["baseline"]["wall_ms_median"],
+        )
+        ratios["cpu_ms"] = safe_ratio(
+            sides["candidate"]["cpu_ms_median"],
+            sides["baseline"]["cpu_ms_median"],
+        )
+        ratios["memory_mib"] = safe_ratio(
+            sides["candidate"]["memory_peak_mib"],
+            sides["baseline"]["memory_peak_mib"],
+        )
+        lua_probe_results.append(
+            {
+                "id": sid,
+                "desc": scenario["desc"],
+                "scripts_on": scenario["scripts_on"],
+                "baseline": sides["baseline"],
+                "candidate": sides["candidate"],
+                "candidate_vs_baseline": ratios,
+            }
+        )
+
+    lua_timer_metric_keys = [
+        "timer_elapsed_s",
+        "timer_count",
+        "timer_expected_count",
+        "timer_missed_ratio",
+        "timer_gap_mean_ms",
+        "timer_gap_p95_ms",
+        "timer_gap_max_ms",
+        "timer_callback_wall_mean_ms",
+        "timer_callback_wall_max_ms",
+        "timer_timepos_nil",
+    ]
+    lua_playback_results = []
+    for workload in LUA_PLAYBACK_WORKLOADS:
+        wid = workload["id"]
+        side_stats: dict[str, dict] = {}
+        for side in ("baseline", "candidate"):
+            all_runs = lua_playback_records[wid][side]
+            valid = [r for r in all_runs if "error" not in r]
+            stats = summarize_playback_side(valid)
+            stats["total_runs"] = len(all_runs)
+            stats["valid_runs"] = len(valid)
+            stats["errors"] = [r["error"] for r in all_runs if "error" in r]
+            if workload.get("probe"):
+                stats["timer"] = {
+                    key: lua_metric_median(all_runs, key)
+                    for key in lua_timer_metric_keys
+                }
+                stats["jit_version"] = lua_metric_str(all_runs, "jit_version")
+            side_stats[side] = stats
+        lua_playback_results.append(
+            {
+                "id": wid,
+                "desc": workload["desc"],
+                "frames": workload["frames"],
+                "probe": bool(workload.get("probe")),
+                "baseline": side_stats["baseline"],
+                "candidate": side_stats["candidate"],
+                "cpu_ratio": safe_ratio(
+                    side_stats["candidate"]["cpu_cores"],
+                    side_stats["baseline"]["cpu_cores"],
+                ),
+                "memory_ratio": safe_ratio(
+                    side_stats["candidate"]["memory_peak_bytes"],
+                    side_stats["baseline"]["memory_peak_bytes"],
+                ),
+            }
+        )
+
+    classic_playback_by_id = {s["id"]: s for s in playback_results}
+    lua_playback_on_off = []
+    for wid, classic_id in (
+        ("lua_builtin_h264_1080p", "playback_h264_1080p"),
+        ("lua_builtin_hevc_4k", "playback_hevc_4k"),
+        ("lua_builtin_libass", "playback_libass"),
+    ):
+        lua_row = next((r for r in lua_playback_results if r["id"] == wid), None)
+        classic_row = classic_playback_by_id.get(classic_id)
+        if not lua_row or not classic_row:
+            continue
+        entry: dict = {"lua_id": wid, "classic_id": classic_id}
+        for side in ("baseline", "candidate"):
+            entry[side] = {
+                "cpu_ratio_on_off": safe_ratio(
+                    lua_row[side]["cpu_cores"], classic_row[side]["cpu_cores"]
+                ),
+                "memory_ratio_on_off": safe_ratio(
+                    lua_row[side]["memory_peak_bytes"],
+                    classic_row[side]["memory_peak_bytes"],
+                ),
+            }
+        lua_playback_on_off.append(entry)
+
     geomean = (
         math.exp(
             sum(math.log(s["paired_speedup"]["median"]) for s in summaries)
@@ -815,6 +1525,18 @@ def main() -> int:
         "skipped": skipped,
         "playback": playback_results,
         "geomean_speedup": geomean,
+        "lua_startup_rounds": opts.lua_startup_rounds,
+        "lua_rounds": opts.lua_rounds,
+        "lua": {
+            "startup": {
+                "conditions": lua_startup_stats,
+                "overhead": lua_startup_overhead,
+                "candidate_vs_baseline": lua_startup_compare,
+            },
+            "probe": lua_probe_results,
+            "playback": lua_playback_results,
+            "playback_on_off": lua_playback_on_off,
+        },
     }
     (output_dir / "results.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -862,6 +1584,241 @@ def main() -> int:
     md.append(f"{labels['baseline']}: " + " | ".join(versions["baseline"]))
     md.append(f"{labels['candidate']}: " + " | ".join(versions["candidate"]))
     md.append("```")
+    md.append("")
+    md.append("### Lua 脚本专项")
+    md.append("")
+    md.append(
+        "说明：`--load-scripts=no` 只禁用配置目录自动加载用户脚本，"
+        "不会关闭 mpv 内置 Lua 脚本；因此经典吞吐/播放段额外显式传 "
+        "`--osc=no --ytdl=no --load-stats-overlay=no --load-console=no "
+        "--load-auto-profiles=no --load-select=no --load-positioning=no "
+        "--load-commands=no --load-context-menu=no` 才是真正关闭 Lua。"
+        "Lua 专项默认保持全部内置脚本开启（Windows 下为 osc / ytdl_hook / "
+        "stats / console / auto_profiles / select / positioning / commands 共 8 个），"
+        "需要时再叠加自定义 `lua_probe.lua`。GitHub runner 没有硬件功率计，"
+        "下面用进程 CPU 时间/占用和定时器响应作为功耗代理。"
+    )
+    md.append("")
+    md.append(
+        f"#### 1. 启动加载内置 Lua 脚本（{opts.lua_startup_rounds} 轮中位，"
+        "解码 1 帧，`--untimed`）"
+    )
+    md.append("")
+    md.append(
+        "| 构建 | 内置脚本关闭（wall / CPU / 内存） | 内置脚本开启（wall / CPU / 内存） | "
+        "开启−关闭 wall | 开启/关闭 wall | 开启/关闭 CPU |"
+    )
+    md.append("|---|---:|---:|---:|---:|---:|")
+
+    def startup_triple(stats: dict) -> str:
+        return (
+            f"{fmt(stats['wall_ms_median'], 1)} ms / "
+            f"{fmt(stats['cpu_ms_median'], 1)} ms / "
+            f"{fmt(stats['memory_peak_mib'], 1)} MiB"
+        )
+
+    for side in ("baseline", "candidate"):
+        off = lua_startup_stats["scripts_off"][side]
+        on = lua_startup_stats["scripts_on"][side]
+        oh = lua_startup_overhead[side]
+        delta = oh["wall_delta_ms"]
+        delta_str = "-" if delta is None else f"{delta:+.1f} ms"
+        md.append(
+            "| {label} | {off} | {on} | {delta} | {wallr} | {cpur} |".format(
+                label=md_cell(labels[side]),
+                off=startup_triple(off),
+                on=startup_triple(on),
+                delta=delta_str,
+                wallr=fmt_ratio(oh["wall_ratio_on_off"]),
+                cpur=fmt_ratio(oh["cpu_ratio_on_off"]),
+            )
+        )
+    on_cmp = lua_startup_compare["scripts_on"]
+    off_cmp = lua_startup_compare["scripts_off"]
+    md.append("")
+    md.append(
+        "- 候选/基线（耗时，<1 表示候选更快）："
+        f"内置关闭 wall {fmt_ratio(off_cmp['wall_ratio_cand_vs_base'])}，"
+        f"CPU {fmt_ratio(off_cmp['cpu_ratio_cand_vs_base'])}；"
+        f"内置开启 wall {fmt_ratio(on_cmp['wall_ratio_cand_vs_base'])}，"
+        f"CPU {fmt_ratio(on_cmp['cpu_ratio_cand_vs_base'])}。"
+    )
+    md.append("")
+    md.append(f"#### 2. LuaJIT / mpv Lua API 微基准（{opts.lua_rounds} 轮中位）")
+    md.append("")
+    md.append(
+        "计时为脚本内 `os.clock()`（越小越好）；外部 wall/CPU 是整个 mpv 进程"
+        "（含启动、脚本加载和 1 帧解码）。候选/基线 <1 表示候选更快或占用更低。"
+    )
+    probe_metric_rows = [
+        ("算术循环 40M 次（首次，含 JIT 编译）", "arith_first_clock_s", 1000.0),
+        ("算术循环 40M 次（热身后）", "arith_clock_s", 1000.0),
+        ("table 读写循环 20M 次", "table_clock_s", 1000.0),
+        ("string.format 100k 次", "string_clock_s", 1000.0),
+        ("mp.get_property_number 20k 次", "api_num_clock_s", 1000.0),
+        ("mp.get_property 5k 次", "api_str_clock_s", 1000.0),
+    ]
+    for row in lua_probe_results:
+        b = row["baseline"]
+        c = row["candidate"]
+        md.append("")
+        md.append(
+            f"**{md_cell(row['desc'])}**（LuaJIT: "
+            f"{md_cell(b['jit_version'])} / {md_cell(c['jit_version'])}）"
+        )
+        md.append("")
+        if b["valid_runs"] == 0 and c["valid_runs"] == 0:
+            errs = b["errors"] + c["errors"]
+            md.append("运行失败：" + md_cell(errs[0] if errs else "unknown"))
+            continue
+        md.append(
+            "| 指标 | {b} | {c} | 候选/基线 |".format(
+                b=md_cell(labels["baseline"]), c=md_cell(labels["candidate"])
+            )
+        )
+        md.append("|---|---:|---:|---:|")
+        for label, key, scale in probe_metric_rows:
+            bv = b["metrics"].get(key)
+            cv = c["metrics"].get(key)
+            bs = "-" if bv is None else f"{bv * scale:.2f} ms"
+            cs = "-" if cv is None else f"{cv * scale:.2f} ms"
+            ratio = row["candidate_vs_baseline"].get(key)
+            md.append(f"| {label} | {bs} | {cs} | {fmt_ratio(ratio)} |")
+        md.append(
+            "| 外部进程 wall（含启动/加载/退出） | {b} ms | {c} ms | {r} |".format(
+                b=fmt(b["wall_ms_median"], 1),
+                c=fmt(c["wall_ms_median"], 1),
+                r=fmt_ratio(row["candidate_vs_baseline"].get("wall_ms")),
+            )
+        )
+        md.append(
+            "| 外部进程 CPU（GetProcessTimes） | {b} ms | {c} ms | {r} |".format(
+                b=fmt(b["cpu_ms_median"], 1),
+                c=fmt(c["cpu_ms_median"], 1),
+                r=fmt_ratio(row["candidate_vs_baseline"].get("cpu_ms")),
+            )
+        )
+        md.append(
+            "| 峰值 Working Set | {b} MiB | {c} MiB | {r} |".format(
+                b=fmt(b["memory_peak_mib"], 1),
+                c=fmt(c["memory_peak_mib"], 1),
+                r=fmt_ratio(row["candidate_vs_baseline"].get("memory_mib")),
+            )
+        )
+    md.append("")
+    md.append("#### 3. 内置 Lua 脚本开启后的实时播放：CPU / 内存")
+    md.append("")
+    md.append(
+        "正常速度播放（不加 `--untimed`），`vo=null --audio=no --hwdec=no --framedrop=no`；"
+        "默认内置 Lua 脚本开启。`lua_timer_*` 额外加载自定义 5ms 周期定时器，"
+        "每次回调查询 `time-pos`。CPU 对比/内存对比 = 候选/基线，<1 表示候选占用更低。"
+    )
+    md.append("")
+    md.append(
+        "| 场景 | 帧数 | {b} CPU（整机/单核） | {c} CPU（整机/单核） | CPU 对比 | "
+        "{b} 内存峰值 | {c} 内存峰值 | 内存对比 |".format(
+            b=md_cell(labels["baseline"]), c=md_cell(labels["candidate"])
+        )
+    )
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    for s in lua_playback_results:
+        md.append(
+            "| {desc} | {frames} | {bcpu} | {ccpu} | {cpu_ratio} | "
+            "{bmem} | {cmem} | {mem_ratio} |".format(
+                desc=md_cell(s["desc"]),
+                frames=s["frames"],
+                bcpu=fmt_playback_cpu(s["baseline"]),
+                ccpu=fmt_playback_cpu(s["candidate"]),
+                cpu_ratio=fmt_ratio(s["cpu_ratio"]),
+                bmem=fmt_playback_mem(s["baseline"]),
+                cmem=fmt_playback_mem(s["candidate"]),
+                mem_ratio=fmt_ratio(s["memory_ratio"]),
+            )
+        )
+    lua_errors = []
+    for s in lua_playback_results:
+        for side in ("baseline", "candidate"):
+            for err in s[side]["errors"]:
+                lua_errors.append(f"{s['id']} / {labels[side]}: {err}")
+    if lua_errors:
+        md.append("")
+        md.append("Lua 播放失败记录：")
+        for err in lua_errors[:10]:
+            md.append(f"- {md_cell(err)}")
+    timer_rows = [s for s in lua_playback_results if s["probe"]]
+    if timer_rows:
+        md.append("")
+        md.append(
+            "**Lua 定时器响应（5ms 周期，每次回调查询 `time-pos`；轮次中位）**"
+        )
+        md.append("")
+        md.append(
+            "| 场景 | 构建 | 回调次数 / 期望 | 平均间隔 | p95 间隔 | 最大间隔 | "
+            "丢点率 | 回调内属性查询平均 / 最大 |"
+        )
+        md.append("|---|---|---:|---:|---:|---:|---:|---:|")
+        for s in timer_rows:
+            for side in ("baseline", "candidate"):
+                t = s[side].get("timer") or {}
+                count = t.get("timer_count")
+                expected = t.get("timer_expected_count")
+                if count is None and expected is None:
+                    md.append(
+                        f"| {md_cell(s['desc'])} | {md_cell(labels[side])} | - | - | - | - | - | - |"
+                    )
+                    continue
+                missed = t.get("timer_missed_ratio")
+                missed_str = "-" if missed is None else f"{missed * 100.0:.2f}%"
+                md.append(
+                    "| {desc} | {label} | {cnt} / {exp} | {mean} ms | {p95} ms | "
+                    "{maxg} ms | {miss} | {cbmean} / {cbmax} ms |".format(
+                        desc=md_cell(s["desc"]),
+                        label=md_cell(labels[side]),
+                        cnt=fmt(count, 0),
+                        exp=fmt(expected, 0),
+                        mean=fmt(t.get("timer_gap_mean_ms"), 2),
+                        p95=fmt(t.get("timer_gap_p95_ms"), 2),
+                        maxg=fmt(t.get("timer_gap_max_ms"), 2),
+                        miss=missed_str,
+                        cbmean=fmt(t.get("timer_callback_wall_mean_ms"), 3),
+                        cbmax=fmt(t.get("timer_callback_wall_max_ms"), 3),
+                    )
+                )
+    if lua_playback_on_off:
+        md.append("")
+        md.append(
+            "**内置 Lua 脚本开启 vs 关闭的播放开销**"
+            "（经典播放段为显式关闭；比值为同一构建自身 开启/关闭，"
+            ">1 表示内置 Lua 增加占用）"
+        )
+        md.append("")
+        md.append(
+            "| 场景（开 vs 关） | {b} CPU 开/关 | {b} 内存 开/关 | "
+            "{c} CPU 开/关 | {c} 内存 开/关 |".format(
+                b=md_cell(labels["baseline"]), c=md_cell(labels["candidate"])
+            )
+        )
+        md.append("|---|---:|---:|---:|---:|")
+        lua_by_id = {s["id"]: s for s in lua_playback_results}
+        classic_by_id = {s["id"]: s for s in playback_results}
+        for entry in lua_playback_on_off:
+            lr = lua_by_id.get(entry["lua_id"])
+            cr = classic_by_id.get(entry["classic_id"])
+            if not lr or not cr:
+                continue
+            md.append(
+                "| {desc} | {bcpu} | {bmem} | {ccpu} | {cmem} |".format(
+                    desc=md_cell(
+                        f"{lr['desc']}（对照：{cr['desc']}）"
+                    ),
+                    bcpu=fmt_ratio(entry["baseline"]["cpu_ratio_on_off"]),
+                    bmem=fmt_ratio(entry["baseline"]["memory_ratio_on_off"]),
+                    ccpu=fmt_ratio(entry["candidate"]["cpu_ratio_on_off"]),
+                    cmem=fmt_ratio(entry["candidate"]["memory_ratio_on_off"]),
+                )
+            )
+    md.append("")
+    md.append("#### 4. 原有吞吐与实时播放对比（显式关闭内置 Lua 脚本）")
     md.append("")
     if summaries:
         md.append(
