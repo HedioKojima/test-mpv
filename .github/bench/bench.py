@@ -31,7 +31,6 @@ MPV_COMMON = [
     "--framedrop=no",
     "--no-terminal",
     "--msg-level=all=error",
-    "--loop-file=inf",
 ]
 
 WORKLOADS = [
@@ -46,7 +45,7 @@ WORKLOADS = [
         "id": "hevc_1080p",
         "desc": "HEVC 1080p 软解",
         "asset": "hevc_1080p.mp4",
-        "frames": 450,
+        "frames": 300,
         "extra": [],
     },
     {
@@ -60,7 +59,7 @@ WORKLOADS = [
         "id": "vp9_1080p",
         "desc": "VP9 1080p 软解",
         "asset": "vp9_1080p.webm",
-        "frames": 450,
+        "frames": 300,
         "extra": [],
     },
     {
@@ -223,7 +222,7 @@ def make_stress_ass(path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_once(exe: Path, args: list[str], cwd: Path, timeout_s: int = 600) -> dict:
+def run_once(exe: Path, args: list[str], cwd: Path, timeout_s: int = 180) -> dict:
     cmd = [str(exe), *args]
     started = time.perf_counter()
     proc = subprocess.Popen(
