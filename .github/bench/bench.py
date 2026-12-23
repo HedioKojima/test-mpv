@@ -229,15 +229,15 @@ def run_once(exe: Path, args: list[str], cwd: Path, timeout_s: int = 180) -> dic
         cmd,
         cwd=str(cwd),
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     handle = _open_process(proc.pid)
     try:
-        _, stderr = proc.communicate(timeout=timeout_s)
+        stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         proc.kill()
-        _, stderr = proc.communicate()
+        proc.communicate()
         _close_process(handle)
         raise RuntimeError(f"mpv timed out after {timeout_s}s: {' '.join(cmd)}")
     wall_s = time.perf_counter() - started
@@ -245,9 +245,9 @@ def run_once(exe: Path, args: list[str], cwd: Path, timeout_s: int = 180) -> dic
     _close_process(handle)
 
     if proc.returncode != 0:
-        err = (stderr or b"")[-2000:].decode("utf-8", "replace")
+        output = ((stdout or b"") + (stderr or b""))[-3000:].decode("utf-8", "replace")
         raise RuntimeError(
-            f"mpv exited with code {proc.returncode}: {' '.join(cmd)}\n{err}"
+            f"mpv exited with code {proc.returncode}: {' '.join(cmd)}\n{output}"
         )
     return {"wall_s": wall_s, "cpu_s": cpu_s}
 
