@@ -11,7 +11,7 @@ Actions → **Benchmark mpv** → Run workflow, for example:
 - `baseline_asset`: `All-in-One-MPV-git-20261217.7z`
 - `candidate_tag`: `bleeding_edge-x86-64-v3`
 - `candidate_asset`: `All-in-One-MPV-git-20261222.7z`
-- `rounds`: `5` (default)
+- `rounds`: `7` (default)
 - `warmup`: `1` (default)
 
 Results are written to the job summary and uploaded as the `mpv-bench-results` artifact (`summary.md`, `results.json`, `sub_stress.ass`).

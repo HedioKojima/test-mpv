@@ -26,7 +26,7 @@ on:
       rounds:
         description: 配对轮数
         type: string
-        default: "5"
+        default: "7"
       warmup:
         description: 预热次数（不计入统计）
         type: string
@@ -116,6 +116,7 @@ jobs:
     - name: Run benchmark
       shell: pwsh
       env:
+        PYTHONUTF8: "1"
         ROUNDS: ${{ inputs.rounds }}
         WARMUP: ${{ inputs.warmup }}
       run: |

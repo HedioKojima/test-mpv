@@ -19,6 +19,11 @@ import sys
 import time
 from pathlib import Path
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 # Options shared by every workload.  Keep builds isolated from user config and
 # make mpv decode as fast as it can, without sleeping for real playback timing.
 MPV_COMMON = [
@@ -285,7 +290,7 @@ def main() -> int:
     parser.add_argument("--baseline", required=True, help="基线构建目录或 mpv.exe")
     parser.add_argument("--candidate", required=True, help="候选构建目录或 mpv.exe")
     parser.add_argument("--assets", required=True, help="测试片目录")
-    parser.add_argument("--rounds", type=int, default=5, help="配对轮数")
+    parser.add_argument("--rounds", type=int, default=7, help="配对轮数")
     parser.add_argument("--warmup", type=int, default=1, help="预热次数")
     parser.add_argument("--output", default="bench-results", help="结果输出目录")
     opts = parser.parse_args()
@@ -506,13 +511,14 @@ def main() -> int:
 
     summary_text = "\n".join(md)
     (output_dir / "summary.md").write_text(summary_text, encoding="utf-8")
-    print()
-    print(summary_text)
 
     step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if step_summary:
         with open(step_summary, "a", encoding="utf-8") as fh:
             fh.write(summary_text)
+
+    print()
+    print(summary_text)
     return 0
 
 
