@@ -260,14 +260,14 @@ def fmt(value: float | None, digits: int = 2) -> str:
 
 
 def build_workload_args(
-    workload: dict, assets_dir: Path, ass_path: Path
+    workload: dict, assets_dir: Path, ass_path: Path, frames: int | None = None
 ) -> list[str]:
     asset = (assets_dir / workload["asset"]).resolve()
     if not asset.is_file():
         raise SystemExit(f"Missing benchmark asset: {asset}")
     args = [
         *MPV_COMMON,
-        f"--frames={workload['frames']}",
+        f"--frames={workload['frames'] if frames is None else frames}",
     ]
     for extra in workload["extra"]:
         args.append(extra.replace("{ASS}", str(ass_path)))
@@ -312,17 +312,53 @@ def main() -> int:
         w["id"]: build_workload_args(w, assets_dir, ass_path) for w in WORKLOADS
     }
 
+    def brief_error(exc: Exception) -> str:
+        lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+        return lines[-1][:300] if lines else "unknown error"
+
+    # Probe with a few frames first.  A workload that both builds cannot run
+    # (for example AV1 when FFmpeg was built without dav1d/libaom) is skipped
+    # instead of aborting the whole comparison.
+    active_workloads = []
+    skipped: list[dict] = []
+    for workload in WORKLOADS:
+        probe_args = build_workload_args(
+            workload, assets_dir, ass_path, frames=min(5, workload["frames"])
+        )
+        failures = {}
+        for label in ("baseline", "candidate"):
+            try:
+                run_once(exes[label], probe_args, exes[label].parent, timeout_s=60)
+            except RuntimeError as exc:
+                failures[label] = exc
+        if len(failures) == 2:
+            reason = brief_error(failures["baseline"])
+            skipped.append(
+                {"id": workload["id"], "desc": workload["desc"], "reason": reason}
+            )
+            print(f"[skip] {workload['id']}: both builds failed: {reason}", flush=True)
+        elif failures:
+            label, exc = next(iter(failures.items()))
+            raise RuntimeError(
+                f"probe failed for {workload['id']} ({label}): {exc}"
+            )
+        else:
+            active_workloads.append(workload)
+
+    if not active_workloads:
+        raise SystemExit("No benchmark workload could run on either build")
+
     # Warm up page cache, CPU frequency and mpv startup.  Results are discarded.
     for _ in range(opts.warmup):
-        for workload in WORKLOADS:
+        for workload in active_workloads:
             for label in ("baseline", "candidate"):
                 run_once(exes[label], workload_args[workload["id"]], exes[label].parent)
 
     records = {
-        w["id"]: {"baseline": [], "candidate": []} for w in WORKLOADS
+        w["id"]: {"baseline": [], "candidate": []} for w in active_workloads
     }
     for round_idx in range(opts.rounds):
-        order = list(WORKLOADS)
+        order = list(active_workloads)
         if round_idx % 2 == 1:
             order.reverse()
         for workload in order:
@@ -346,7 +382,7 @@ def main() -> int:
                 )
 
     summaries = []
-    for workload in WORKLOADS:
+    for workload in active_workloads:
         wid = workload["id"]
         frames = workload["frames"]
         base_runs = records[wid]["baseline"]
@@ -408,6 +444,7 @@ def main() -> int:
         "rounds": opts.rounds,
         "warmup": opts.warmup,
         "workloads": summaries,
+        "skipped": skipped,
         "geomean_speedup": geomean,
     }
     (output_dir / "results.json").write_text(
@@ -460,6 +497,12 @@ def main() -> int:
         f"**几何平均加速比：{geomean:.3f}× ({(geomean - 1.0) * 100.0:+.1f}%)**"
     )
     md.append("")
+    if skipped:
+        md.append("跳过的场景（两个构建都无法运行）：")
+        md.append("")
+        for item in skipped:
+            md.append(f"- {item['desc']}: {item['reason']}")
+        md.append("")
 
     summary_text = "\n".join(md)
     (output_dir / "summary.md").write_text(summary_text, encoding="utf-8")
