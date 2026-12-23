@@ -22,9 +22,13 @@ on:
         type: string
         default: Clang64
       rounds:
-        description: 配对轮数
+        description: 吞吐配对轮数
         type: string
         default: "7"
+      playback_rounds:
+        description: 实时播放 CPU/内存测试轮数
+        type: string
+        default: "3"
       warmup:
         description: 预热次数（不计入统计）
         type: string
@@ -40,7 +44,7 @@ concurrency:
 jobs:
   benchmark:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
@@ -60,7 +64,7 @@ jobs:
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: bench-assets
-        key: bench-assets-bbb-1080p-20MB-v1
+        key: bench-assets-bbb-1080p-20MB-4k-40M-v2
 
     - name: Download benchmark clips
       if: steps.clips-cache.outputs.cache-hit != 'true'
@@ -77,6 +81,10 @@ jobs:
           "$base/mp4/av1/1080/Big_Buck_Bunny_1080_10s_20MB.mp4"
         curl -fsSL --retry 3 --retry-delay 2 -o bench-assets/vp9_1080p.webm \
           "$base/webm/vp9/1080/Big_Buck_Bunny_1080_10s_20MB.webm"
+        curl -fsSL --retry 3 --retry-delay 2 --max-time 600 -o bench-assets/h264_4k.mp4 \
+          "https://repo.jellyfin.org/test-videos/SDR/AVC/Test%20Jellyfin%204K%20AVC%2040M.mp4"
+        curl -fsSL --retry 3 --retry-delay 2 --max-time 600 -o bench-assets/hevc_4k.mp4 \
+          "https://repo.jellyfin.org/test-videos/SDR/HEVC%208bit/Test%20Jellyfin%204K%20HEVC%208bit%2040M.mp4"
 
     - name: Download builds
       shell: bash
@@ -193,6 +201,7 @@ jobs:
       env:
         PYTHONUTF8: "1"
         ROUNDS: ${{ inputs.rounds }}
+        PLAYBACK_ROUNDS: ${{ inputs.playback_rounds }}
         WARMUP: ${{ inputs.warmup }}
         BASELINE_LABEL: ${{ inputs.baseline_label }}
         CANDIDATE_LABEL: ${{ inputs.candidate_label }}
@@ -208,6 +217,7 @@ jobs:
           --candidate-source "$env:CANDIDATE_SPEC" `
           --assets bench-assets `
           --rounds "$env:ROUNDS" `
+          --playback-rounds "$env:PLAYBACK_ROUNDS" `
           --warmup "$env:WARMUP" `
           --output bench-results
 

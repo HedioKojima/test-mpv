@@ -22,7 +22,8 @@ Examples:
 - Or directly from a run: `artifact://HedioKojima/media-autobuild_suite/51054150880/mpv-x64-clang64-20261222_1228.7z`
 
 `baseline_label` / `candidate_label` set the display names used in the report. `rounds`
-(default `7`) and `warmup` (default `1`) control the paired runs.
+(default `7`) controls the paired throughput runs, `playback_rounds` (default `3`) controls
+the real-time playback CPU/memory runs, and `warmup` (default `1`) sets warmup passes.
 
 ### Artifact access (`BENCH_GH_TOKEN`)
 
@@ -40,9 +41,25 @@ Benchmarks only CPU paths: software decode (H.264 / HEVC / AV1 / VP9 1080p), sws
 upscale to 4K, and libass subtitle rendering. Hosted Windows runners have no GPU, so hardware
 decoding and `vo=gpu-next` performance are not measured.
 
+## Throughput benchmark
+
 Each workload runs with `vo=null --audio=no --hwdec=no --untimed`, after warmup, in alternating
 A/B order. The report gives per-workload fps, paired speedup (baseline time / candidate time;
 median and min–max), CPU ms/frame, binary size, and the geometric mean across paired workloads.
+
+## Real-time playback CPU / memory benchmark
+
+The same two builds also play 10-second clips at normal speed (without `--untimed`) with
+`vo=null --audio=no --hwdec=no --framedrop=no`:
+
+- H.264 1080p and H.264 4K (Jellyfin 4K AVC 40M sample)
+- HEVC 1080p and HEVC 4K (Jellyfin 4K HEVC 8-bit 40M sample)
+- H.264 1080p + libass stress subtitles
+
+For each run, Windows `GetProcessTimes` (CPU time) and `GetProcessMemoryInfo` (peak working
+set) are read from the mpv process. CPU load is reported as a percentage of all logical CPUs
+(Task Manager style) and as single-core percentage; memory is reported as peak MiB. Comparisons
+use candidate / baseline, where `<1` means lower usage by the candidate.
 
 Before measuring, every workload is probed on both builds with a few frames:
 

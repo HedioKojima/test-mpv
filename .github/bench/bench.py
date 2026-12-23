@@ -16,6 +16,7 @@ import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -82,6 +83,57 @@ WORKLOADS = [
     },
 ]
 
+# Real-time playback workloads: same options as MPV_COMMON but *without*
+# --untimed, so mpv paces playback at normal speed.  Used to measure average
+# CPU load and peak memory during playback.
+PLAYBACK_COMMON = [
+    "--no-config",
+    "--load-scripts=no",
+    "--vo=null",
+    "--audio=no",
+    "--hwdec=no",
+    "--framedrop=no",
+    "--msg-level=all=error",
+]
+
+PLAYBACK_WORKLOADS = [
+    {
+        "id": "playback_h264_1080p",
+        "desc": "H.264 1080p 实时软解播放",
+        "asset": "h264_1080p.mp4",
+        "frames": 600,
+        "extra": [],
+    },
+    {
+        "id": "playback_h264_4k",
+        "desc": "H.264 4K 实时软解播放",
+        "asset": "h264_4k.mp4",
+        "frames": 300,
+        "extra": [],
+    },
+    {
+        "id": "playback_hevc_1080p",
+        "desc": "HEVC 1080p 实时软解播放",
+        "asset": "hevc_1080p.mp4",
+        "frames": 300,
+        "extra": [],
+    },
+    {
+        "id": "playback_hevc_4k",
+        "desc": "HEVC 4K 实时软解播放",
+        "asset": "hevc_4k.mp4",
+        "frames": 300,
+        "extra": [],
+    },
+    {
+        "id": "playback_libass",
+        "desc": "H.264 1080p + libass 实时字幕播放",
+        "asset": "h264_1080p.mp4",
+        "frames": 600,
+        "extra": ["--vf=sub", "--sub-file={ASS}"],
+    },
+]
+
 # --------------------------------------------------------------------------
 # Windows process CPU time (GetProcessTimes), optional but more stable than
 # wall time when the runner is noisy.
@@ -91,12 +143,28 @@ if os.name == "nt":
     from ctypes import wintypes
 
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _psapi = ctypes.WinDLL("psapi", use_last_error=True)
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _PROCESS_VM_READ = 0x0010
 
     class _FILETIME(ctypes.Structure):
         _fields_ = [
             ("dwLowDateTime", wintypes.DWORD),
             ("dwHighDateTime", wintypes.DWORD),
+        ]
+
+    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
         ]
 
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -111,9 +179,20 @@ if os.name == "nt":
     _kernel32.GetProcessTimes.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _psapi.GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+        wintypes.DWORD,
+    ]
+    _psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
 
     def _open_process(pid: int):
-        handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        access = _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_VM_READ
+        handle = _kernel32.OpenProcess(access, False, pid)
+        if not handle:
+            handle = _kernel32.OpenProcess(
+                _PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+            )
         return handle or None
 
     def _filetime_seconds(ft: _FILETIME) -> float:
@@ -137,6 +216,21 @@ if os.name == "nt":
             return None
         return _filetime_seconds(kernel) + _filetime_seconds(user)
 
+    def _read_memory(handle) -> dict | None:
+        if not handle:
+            return None
+        pmc = _PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(pmc)
+        ok = _psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb)
+        if not ok:
+            return None
+        return {
+            "working_set_bytes": int(pmc.WorkingSetSize),
+            "peak_working_set_bytes": int(pmc.PeakWorkingSetSize),
+            "pagefile_bytes": int(pmc.PagefileUsage),
+            "peak_pagefile_bytes": int(pmc.PeakPagefileUsage),
+        }
+
     def _close_process(handle) -> None:
         if handle:
             _kernel32.CloseHandle(handle)
@@ -147,6 +241,9 @@ else:  # pragma: no cover - allows a dry run on Linux
         return None
 
     def _read_cpu_seconds(handle) -> float | None:
+        return None
+
+    def _read_memory(handle) -> dict | None:
         return None
 
     def _close_process(handle) -> None:
@@ -226,7 +323,13 @@ def make_stress_ass(path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def run_once(exe: Path, args: list[str], cwd: Path, timeout_s: int = 180) -> dict:
+def run_once(
+    exe: Path,
+    args: list[str],
+    cwd: Path,
+    timeout_s: int = 180,
+    monitor_memory: bool = False,
+) -> dict:
     cmd = [str(exe), *args]
     started = time.perf_counter()
     proc = subprocess.Popen(
@@ -237,23 +340,61 @@ def run_once(exe: Path, args: list[str], cwd: Path, timeout_s: int = 180) -> dic
         stderr=subprocess.PIPE,
     )
     handle = _open_process(proc.pid)
+
+    stop_event = threading.Event()
+    memory_samples: list[int] = []
+    monitor_thread = None
+
+    def _sample_memory() -> None:
+        while not stop_event.is_set():
+            info = _read_memory(handle)
+            if info:
+                memory_samples.append(info["working_set_bytes"])
+            stop_event.wait(0.05)
+
+    if monitor_memory and handle:
+        monitor_thread = threading.Thread(target=_sample_memory, daemon=True)
+        monitor_thread.start()
+
+    timed_out = False
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        timed_out = True
         proc.kill()
-        proc.communicate()
-        _close_process(handle)
-        raise RuntimeError(f"mpv timed out after {timeout_s}s: {' '.join(cmd)}")
+        stdout, stderr = proc.communicate()
     wall_s = time.perf_counter() - started
+    stop_event.set()
+    if monitor_thread is not None:
+        monitor_thread.join(timeout=1.0)
+
     cpu_s = _read_cpu_seconds(handle)
+    memory_final = _read_memory(handle) if monitor_memory else None
     _close_process(handle)
 
+    if timed_out:
+        raise RuntimeError(f"mpv timed out after {timeout_s}s: {' '.join(cmd)}")
     if proc.returncode != 0:
         output = ((stdout or b"") + (stderr or b""))[-3000:].decode("utf-8", "replace")
         raise RuntimeError(
             f"mpv exited with code {proc.returncode}: {' '.join(cmd)}\n{output}"
         )
-    return {"wall_s": wall_s, "cpu_s": cpu_s}
+
+    memory_peak = None
+    if monitor_memory:
+        candidates = []
+        if memory_final:
+            candidates.append(memory_final["peak_working_set_bytes"])
+        if memory_samples:
+            candidates.append(max(memory_samples))
+        if candidates:
+            memory_peak = max(candidates)
+
+    return {
+        "wall_s": wall_s,
+        "cpu_s": cpu_s,
+        "memory_peak_bytes": memory_peak,
+    }
 
 
 def median(values: list[float]) -> float:
@@ -269,13 +410,17 @@ def md_cell(value: object) -> str:
 
 
 def build_workload_args(
-    workload: dict, assets_dir: Path, ass_path: Path, frames: int | None = None
+    workload: dict,
+    assets_dir: Path,
+    ass_path: Path,
+    frames: int | None = None,
+    common: list[str] | None = None,
 ) -> list[str]:
     asset = (assets_dir / workload["asset"]).resolve()
     if not asset.is_file():
         raise SystemExit(f"Missing benchmark asset: {asset}")
     args = [
-        *MPV_COMMON,
+        *(MPV_COMMON if common is None else common),
         f"--frames={workload['frames'] if frames is None else frames}",
     ]
     for extra in workload["extra"]:
@@ -299,11 +444,16 @@ def main() -> int:
     parser.add_argument("--candidate-source", default="", help="候选来源说明")
     parser.add_argument("--assets", required=True, help="测试片目录")
     parser.add_argument("--rounds", type=int, default=7, help="配对轮数")
+    parser.add_argument(
+        "--playback-rounds", type=int, default=3, help="实时播放资源测试轮数"
+    )
     parser.add_argument("--warmup", type=int, default=1, help="预热次数")
     parser.add_argument("--output", default="bench-results", help="结果输出目录")
     opts = parser.parse_args()
     if opts.rounds < 1:
         parser.error("--rounds must be >= 1")
+    if opts.playback_rounds < 1:
+        parser.error("--playback-rounds must be >= 1")
     if opts.warmup < 0:
         parser.error("--warmup must be >= 0")
 
@@ -332,6 +482,13 @@ def main() -> int:
     workload_args = {
         w["id"]: build_workload_args(w, assets_dir, ass_path) for w in WORKLOADS
     }
+    playback_args = {
+        w["id"]: build_workload_args(
+            w, assets_dir, ass_path, common=PLAYBACK_COMMON
+        )
+        for w in PLAYBACK_WORKLOADS
+    }
+    logical_cpus = os.cpu_count() or 1
 
     def brief_error(exc: Exception) -> str:
         lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
@@ -398,6 +555,13 @@ def main() -> int:
                 workload_args[item["workload"]["id"]],
                 exes[label].parent,
             )
+        for workload in PLAYBACK_WORKLOADS:
+            for label in ("baseline", "candidate"):
+                run_once(
+                    exes[label],
+                    playback_args[workload["id"]],
+                    exes[label].parent,
+                )
 
     records = {
         w["id"]: {"baseline": [], "candidate": []} for w in active_workloads
@@ -445,6 +609,44 @@ def main() -> int:
                 ),
                 flush=True,
             )
+
+    playback_records = {
+        w["id"]: {"baseline": [], "candidate": []} for w in PLAYBACK_WORKLOADS
+    }
+    for round_idx in range(opts.playback_rounds):
+        order = list(PLAYBACK_WORKLOADS)
+        if round_idx % 2 == 1:
+            order.reverse()
+        for workload in order:
+            labels_order = ["baseline", "candidate"]
+            if round_idx % 2 == 1:
+                labels_order.reverse()
+            for label in labels_order:
+                result = run_once(
+                    exes[label],
+                    playback_args[workload["id"]],
+                    exes[label].parent,
+                    monitor_memory=True,
+                )
+                playback_records[workload["id"]][label].append(result)
+                cpu_pct = (
+                    result["cpu_s"] / result["wall_s"] / logical_cpus * 100.0
+                    if result["cpu_s"] is not None and result["wall_s"] > 0
+                    else None
+                )
+                mem_mib = (
+                    result["memory_peak_bytes"] / 1024 / 1024
+                    if result["memory_peak_bytes"] is not None
+                    else None
+                )
+                print(
+                    f"[playback {round_idx + 1}/{opts.playback_rounds}] "
+                    f"{workload['id']} {labels[label]}: "
+                    f"wall {result['wall_s']:.2f}s, "
+                    f"cpu {fmt(cpu_pct, 1)}% total, "
+                    f"mem {fmt(mem_mib, 1)} MiB",
+                    flush=True,
+                )
 
     summaries = []
     for workload in active_workloads:
@@ -524,6 +726,67 @@ def main() -> int:
             }
         )
 
+    def summarize_playback_side(runs: list[dict]) -> dict:
+        walls = [r["wall_s"] for r in runs]
+        cpu_cores_list = [
+            r["cpu_s"] / r["wall_s"]
+            for r in runs
+            if r["cpu_s"] is not None and r["wall_s"] > 0
+        ]
+        mem_list = [
+            r["memory_peak_bytes"]
+            for r in runs
+            if r["memory_peak_bytes"] is not None
+        ]
+        cpu_cores = median(cpu_cores_list) if cpu_cores_list else None
+        mem_peak = median(mem_list) if mem_list else None
+        return {
+            "wall_s": walls,
+            "wall_s_median": median(walls),
+            "cpu_s": [r["cpu_s"] for r in runs],
+            "cpu_cores": cpu_cores,
+            "cpu_percent_total": (
+                cpu_cores / logical_cpus * 100.0 if cpu_cores is not None else None
+            ),
+            "cpu_percent_single_core": (
+                cpu_cores * 100.0 if cpu_cores is not None else None
+            ),
+            "memory_peak_bytes": mem_peak,
+            "memory_peak_bytes_values": mem_list,
+            "memory_peak_mib": (
+                mem_peak / 1024.0 / 1024.0 if mem_peak is not None else None
+            ),
+        }
+
+    playback_results = []
+    for workload in PLAYBACK_WORKLOADS:
+        wid = workload["id"]
+        base_stats = summarize_playback_side(playback_records[wid]["baseline"])
+        cand_stats = summarize_playback_side(playback_records[wid]["candidate"])
+        cpu_ratio = (
+            cand_stats["cpu_cores"] / base_stats["cpu_cores"]
+            if cand_stats["cpu_cores"] is not None
+            and base_stats["cpu_cores"] not in (None, 0)
+            else None
+        )
+        memory_ratio = (
+            cand_stats["memory_peak_bytes"] / base_stats["memory_peak_bytes"]
+            if cand_stats["memory_peak_bytes"] is not None
+            and base_stats["memory_peak_bytes"] not in (None, 0)
+            else None
+        )
+        playback_results.append(
+            {
+                "id": wid,
+                "desc": workload["desc"],
+                "frames": workload["frames"],
+                "baseline": base_stats,
+                "candidate": cand_stats,
+                "cpu_ratio": cpu_ratio,
+                "memory_ratio": memory_ratio,
+            }
+        )
+
     geomean = (
         math.exp(
             sum(math.log(s["paired_speedup"]["median"]) for s in summaries)
@@ -545,14 +808,35 @@ def main() -> int:
         "versions": versions,
         "rounds": opts.rounds,
         "warmup": opts.warmup,
+        "playback_rounds": opts.playback_rounds,
+        "logical_cpus": logical_cpus,
         "workloads": summaries,
         "single_supported": single_results,
         "skipped": skipped,
+        "playback": playback_results,
         "geomean_speedup": geomean,
     }
     (output_dir / "results.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
+    def fmt_playback_cpu(stats: dict) -> str:
+        if stats["cpu_percent_total"] is None:
+            return "-"
+        return (
+            f"{stats['cpu_percent_total']:.1f}% / "
+            f"{stats['cpu_percent_single_core']:.1f}%"
+        )
+
+    def fmt_playback_mem(stats: dict) -> str:
+        if stats["memory_peak_mib"] is None:
+            return "-"
+        return f"{stats['memory_peak_mib']:.1f} MiB"
+
+    def fmt_ratio(ratio: float | None) -> str:
+        if ratio is None:
+            return "-"
+        return f"{ratio:.3f}× ({(ratio - 1.0) * 100.0:+.1f}%)"
 
     md: list[str] = []
     md.append("## mpv A/B benchmark")
@@ -616,6 +900,42 @@ def main() -> int:
         )
     else:
         md.append("没有双方都能运行的场景，因此没有配对加速比。")
+    md.append("")
+    md.append(
+        f"### 实时软解播放：CPU 占用与内存占用（{opts.playback_rounds} 轮中位，"
+        f"+{opts.warmup} warmup）"
+    )
+    md.append("")
+    md.append(
+        "正常速度播放（不加 `--untimed`），"
+        "`vo=null --audio=no --hwdec=no --framedrop=no`；"
+        "CPU 占用 = mpv 进程 CPU 时间 / 墙钟时间，整机百分比按 "
+        f"{logical_cpus} 个逻辑 CPU 计算，斜杠后为单核百分比；"
+        "内存为进程峰值 Working Set。CPU/内存对比 = 候选 / 基线，<1 表示候选占用更低。"
+    )
+    md.append("")
+    md.append(
+        "| 场景 | 帧数 | {b} CPU（整机/单核） | {c} CPU（整机/单核） | CPU 对比 | "
+        "{b} 内存峰值 | {c} 内存峰值 | 内存对比 |".format(
+            b=md_cell(labels["baseline"]),
+            c=md_cell(labels["candidate"]),
+        )
+    )
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    for s in playback_results:
+        md.append(
+            "| {desc} | {frames} | {bcpu} | {ccpu} | {cpu_ratio} | "
+            "{bmem} | {cmem} | {mem_ratio} |".format(
+                desc=md_cell(s["desc"]),
+                frames=s["frames"],
+                bcpu=fmt_playback_cpu(s["baseline"]),
+                ccpu=fmt_playback_cpu(s["candidate"]),
+                cpu_ratio=fmt_ratio(s["cpu_ratio"]),
+                bmem=fmt_playback_mem(s["baseline"]),
+                cmem=fmt_playback_mem(s["candidate"]),
+                mem_ratio=fmt_ratio(s["memory_ratio"]),
+            )
+        )
     md.append("")
     if single_results:
         md.append("仅一个构建支持的场景（不参与加速比）：")
