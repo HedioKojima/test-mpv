@@ -29,7 +29,6 @@ MPV_COMMON = [
     "--hwdec=no",
     "--untimed",
     "--framedrop=no",
-    "--no-terminal",
     "--msg-level=all=error",
 ]
 
