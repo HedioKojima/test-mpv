@@ -3,26 +3,24 @@ name: Benchmark mpv
 on:
   workflow_dispatch:
     inputs:
-      source_repo:
-        description: 构建产物所在的仓库（owner/repo）
-        type: string
-        default: HedioKojima/mpv-win64
-      baseline_tag:
-        description: 基线 release tag
-        type: string
-        default: bleeding_edge-x86-64-v3
-      baseline_asset:
-        description: 基线 7z 文件名（例如 All-in-One-MPV-git-20261217.7z）
+      baseline:
+        description: '基线构建：release://owner/repo/tag/asset、artifact://owner/repo/run_id/artifact_name 或 https://...'
         type: string
         required: true
-      candidate_tag:
-        description: 候选 release tag
+        default: release://HedioKojima/mpv-win64/bleeding_edge-x86-64-v3/All-in-One-MPV-git-20261222.7z
+      baseline_label:
+        description: 基线展示名称
         type: string
-        default: bleeding_edge-x86-64-v3
-      candidate_asset:
-        description: 候选 7z 文件名（例如 All-in-One-MPV-git-20261222.7z）
+        default: GCC + mcfthread
+      candidate:
+        description: '候选构建：release://owner/repo/tag/asset、artifact://owner/repo/run_id/artifact_name 或 https://...'
         type: string
         required: true
+        default: release://HedioKojima/test-mpv/fixtures/mpv-x64-clang64-20261222_1228.7z
+      candidate_label:
+        description: 候选展示名称
+        type: string
+        default: Clang64
       rounds:
         description: 配对轮数
         type: string
@@ -83,34 +81,111 @@ jobs:
     - name: Download builds
       shell: bash
       env:
-        SOURCE_REPO: ${{ inputs.source_repo }}
-        BASELINE_TAG: ${{ inputs.baseline_tag }}
-        BASELINE_ASSET: ${{ inputs.baseline_asset }}
-        CANDIDATE_TAG: ${{ inputs.candidate_tag }}
-        CANDIDATE_ASSET: ${{ inputs.candidate_asset }}
+        BASELINE_SPEC: ${{ inputs.baseline }}
+        CANDIDATE_SPEC: ${{ inputs.candidate }}
+        BENCH_GH_TOKEN: ${{ secrets.BENCH_GH_TOKEN }}
       run: |
         set -euo pipefail
-        fetch() {
-          local tag="$1" asset="$2" dest="$3"
-          rm -rf "$dest" && mkdir -p "$dest"
+        fetch_release() {
+          local rest="$1" dest="$2"
+          local owner repo tag asset
+          owner="${rest%%/*}"; rest="${rest#*/}"
+          repo="${rest%%/*}"; rest="${rest#*/}"
+          tag="${rest%%/*}"; asset="${rest#*/}"
+          if [ -z "$owner" ] || [ -z "$repo" ] || [ -z "$tag" ] || [ -z "$asset" ] || [[ "$asset" == */* ]]; then
+            echo "Invalid release spec: release://$1" >&2
+            exit 1
+          fi
           curl -fsSL --retry 3 --retry-delay 2 -o "$dest/$asset" \
-            "https://github.com/$SOURCE_REPO/releases/download/$tag/$asset"
+            "https://github.com/$owner/$repo/releases/download/$tag/$asset"
         }
-        fetch "$BASELINE_TAG" "$BASELINE_ASSET" baseline
-        fetch "$CANDIDATE_TAG" "$CANDIDATE_ASSET" candidate
+        fetch_artifact() {
+          local rest="$1" dest="$2"
+          local owner repo run_id name id
+          owner="${rest%%/*}"; rest="${rest#*/}"
+          repo="${rest%%/*}"; rest="${rest#*/}"
+          run_id="${rest%%/*}"; name="${rest#*/}"
+          if [ -z "$owner" ] || [ -z "$repo" ] || [ -z "$run_id" ] || [ -z "$name" ] || [[ "$name" == */* ]]; then
+            echo "Invalid artifact spec: artifact://$1" >&2
+            exit 1
+          fi
+          if [ -z "${BENCH_GH_TOKEN:-}" ]; then
+            echo "artifact:// 需要仓库 secret BENCH_GH_TOKEN（对源仓库有 Actions read 权限的 PAT）" >&2
+            exit 1
+          fi
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer $BENCH_GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$owner/$repo/actions/runs/$run_id/artifacts?per_page=100" \
+            -o "$dest/artifacts.json"
+          python - "$dest/artifacts.json" "$name" > "$dest/artifact_id" <<'PY'
+        import json
+        import sys
+
+        data = json.load(open(sys.argv[1], encoding="utf-8"))
+        target = sys.argv[2]
+        for item in data.get("artifacts", []):
+            if item.get("name") == target and not item.get("expired"):
+                print(item["id"])
+                break
+        else:
+            sys.exit(f"artifact not found or expired in run: {target}")
+        PY
+          id="$(cat "$dest/artifact_id")"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer $BENCH_GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$owner/$repo/actions/artifacts/$id/zip" \
+            -o "$dest/$name.zip"
+        }
+        fetch_url() {
+          local url="$1" dest="$2" file
+          file="${url%%\?*}"; file="${file##*/}"
+          if [ -z "$file" ]; then
+            echo "Invalid URL: $url" >&2
+            exit 1
+          fi
+          curl -fsSL --retry 3 --retry-delay 2 -o "$dest/$file" "$url"
+        }
+        fetch() {
+          local spec="$1" dest="$2"
+          rm -rf "$dest" && mkdir -p "$dest"
+          case "$spec" in
+            release://*) fetch_release "${spec#release://}" "$dest" ;;
+            artifact://*) fetch_artifact "${spec#artifact://}" "$dest" ;;
+            http://*|https://*) fetch_url "$spec" "$dest" ;;
+            *) echo "Unsupported build spec: $spec" >&2; exit 1 ;;
+          esac
+          ls -l "$dest"
+        }
+        fetch "$BASELINE_SPEC" baseline
+        fetch "$CANDIDATE_SPEC" candidate
 
     - name: Extract builds
       shell: bash
       run: |
         set -euo pipefail
+        extract_archive() {
+          "/c/Program Files/7-Zip/7z.exe" x "$1" "-o$2" -y >/dev/null
+        }
         for d in baseline candidate; do
           shopt -s nullglob
-          files=( "$d"/*.7z )
-          if [ "${#files[@]}" -ne 1 ]; then
-            echo "Expected one .7z in $d, got: ${files[*]:-none}" >&2
+          archives=( "$d"/*.7z "$d"/*.zip )
+          if [ "${#archives[@]}" -lt 1 ]; then
+            echo "No .7z or .zip archive found in $d" >&2
             exit 1
           fi
-          "/c/Program Files/7-Zip/7z.exe" x "${files[0]}" "-o$d/extracted" -y >/dev/null
+          rm -rf "$d/unpacked" "$d/extracted"
+          mkdir -p "$d/unpacked" "$d/extracted"
+          extract_archive "${archives[0]}" "$d/unpacked"
+          # Actions artifact 下载得到的是外层 zip，里面可能还嵌套一个 7z（例如 media-autobuild_suite）。
+          nested=( "$d"/unpacked/*.7z "$d"/unpacked/*.zip "$d"/unpacked/*/*.7z "$d"/unpacked/*/*.zip )
+          if [ "${#nested[@]}" -gt 0 ]; then
+            extract_archive "${nested[0]}" "$d/extracted"
+          else
+            cp -a "$d/unpacked/." "$d/extracted/"
+          fi
+          find "$d/extracted" -maxdepth 4 -iname 'mpv.exe' -print
         done
 
     - name: Run benchmark
@@ -119,10 +194,18 @@ jobs:
         PYTHONUTF8: "1"
         ROUNDS: ${{ inputs.rounds }}
         WARMUP: ${{ inputs.warmup }}
+        BASELINE_LABEL: ${{ inputs.baseline_label }}
+        CANDIDATE_LABEL: ${{ inputs.candidate_label }}
+        BASELINE_SPEC: ${{ inputs.baseline }}
+        CANDIDATE_SPEC: ${{ inputs.candidate }}
       run: |
         python .github/bench/bench.py `
           --baseline baseline/extracted `
           --candidate candidate/extracted `
+          --baseline-label "$env:BASELINE_LABEL" `
+          --candidate-label "$env:CANDIDATE_LABEL" `
+          --baseline-source "$env:BASELINE_SPEC" `
+          --candidate-source "$env:CANDIDATE_SPEC" `
           --assets bench-assets `
           --rounds "$env:ROUNDS" `
           --warmup "$env:WARMUP" `
